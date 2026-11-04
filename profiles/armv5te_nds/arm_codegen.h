@@ -73,6 +73,14 @@ struct CodegenCtx {
     const std::unordered_map<uint64_t, std::string>* names_by_key = nullptr;
     uint32_t current_function_addr = 0xFFFFFFFFu;
     uint32_t current_function_end_addr = 0xFFFFFFFFu;
+    // [local_label_addr, local_label_end_addr): a WIDER window than the
+    // current function inside which every instruction PC has an `L_%08X`
+    // label in the same host C function and runs under the same content
+    // guard -- a coalesced superblock. Only plain B uses it (as a local
+    // goto); BL, leaf inlining and the self-loop rules keep the function
+    // bounds above. Default empty.
+    uint32_t local_label_addr = 0xFFFFFFFFu;
+    uint32_t local_label_end_addr = 0xFFFFFFFFu;
     bool current_function_thumb = false;
     bool force_bx_c_return = false;
     bool trace_live_transfers = false;

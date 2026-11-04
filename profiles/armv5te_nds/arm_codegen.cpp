@@ -513,9 +513,16 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
     // switches modes), this would need updating.
     s << indent << "g_cpu.R[15] = " << fmt_hex32(target) << ";\n";
 
-    if (!is_link &&
-        target >= ctx.current_function_addr &&
-        target < ctx.current_function_end_addr &&
+    const bool in_function = target >= ctx.current_function_addr &&
+        target < ctx.current_function_end_addr;
+    // A superblock member branching to a sibling member: same host C
+    // function, same labels, same validation guard. Without this every such
+    // branch left native code through runtime_link_branch -- in DQ9 a CPU
+    // word-copy loop split by `blt +8; b +8` idioms into three members cost
+    // two dispatcher round trips per copied word.
+    const bool in_local_labels = target >= ctx.local_label_addr &&
+        target < ctx.local_label_end_addr;
+    if (!is_link && (in_function || in_local_labels) &&
         target != branch_pc) {
         s << indent << "runtime_trace_event(RUNTIME_TRACE_BRANCH, "
           << fmt_hex32(branch_pc) << ", " << fmt_hex32(target)
