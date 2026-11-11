@@ -96,6 +96,17 @@ struct CodegenCtx {
     // Incremented once per emitted inline expansion, so the emitter can
     // report how many BL sites were inlined rather than asserting it.
     unsigned* inline_leaf_sites = nullptr;
+    // Folded instruction entry (codegen version 4). With fast_entry_labels
+    // a normal instruction emits `LC_%08X:` past its entry check and counter
+    // bump (undefined and condition-NV instructions emit no label). Only a
+    // caller that emits each PC at most once in a host function may set it
+    // (the body loop does; leaf inlining and hook outcomes must not).
+    // fast_fallthrough says the NEXT instruction is a normal one emitted
+    // right after this one with that label and nothing between (no
+    // after-hook here, no before-hook there), so this instruction's
+    // fall-through tick may bump its counter and jump to it.
+    bool fast_entry_labels = false;
+    bool fast_fallthrough = false;
 };
 
 class ArmCodegen {

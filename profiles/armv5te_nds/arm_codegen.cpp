@@ -236,8 +236,9 @@ std::string code_var_for(const Instr& ins) {
 // every other pc-relative term in this profile does (operand PC reads use
 // pc+4/pc+8 the same way): a dispatch row is keyed by (addr | thumb), so a
 // Thumb body cannot be entered with CPSR.T clear.
-std::string code_numc_expr(uint32_t pc, bool thumb) {
-    return "nds_code_numc(" + fmt_hex32(pc) + ", NDS_ARM9_CODE_K(" +
+std::string code_numc_expr(uint32_t pc, bool thumb,
+                           const char* fn = "nds_code_numc") {
+    return std::string(fn) + "(" + fmt_hex32(pc) + ", NDS_ARM9_CODE_K(" +
            fmt_hex32(pc) + ", " + (thumb ? "1" : "0") + "))";
 }
 std::string data_var_for(const Instr& ins) {
@@ -609,6 +610,8 @@ std::string emit_direct_branch(uint32_t target, uint32_t branch_pc,
         leaf_ctx.inline_leaves = nullptr;   // leaf bodies contain no calls
         leaf_ctx.names_by_key = nullptr;
         leaf_ctx.force_bx_c_return = false;
+        leaf_ctx.fast_entry_labels = false;  // a leaf may expand twice
+        leaf_ctx.fast_fallthrough = false;
         leaf_ctx.current_function_addr = leaf->addr;
         leaf_ctx.current_function_end_addr = leaf->terminator_pc;
         leaf_ctx.current_function_thumb = leaf->thumb;
@@ -2180,14 +2183,45 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // keeping R15 at the current instruction PC here is only for the
     // exception/IRQ resume state read by runtime_irq/runtime_swi.
     os << "    g_cpu.R[15] = " << fmt_hex32(ins.pc) << ";\n";
-    os << "    if (runtime_should_yield()) return;\n";
-    // Retired-insn ordinal (always advances) + armed slow path: the counter
-    // bump is inlined (one increment; NDS_STATIC_CPU folds the index) and the
-    // optional payloads — deep-trace ring, event-break check, MC-HP-002 fp
-    // ring — run only while armed. Placed AFTER the yield check so a yielded
-    // (not-executed) instruction is not counted or fingerprinted.
-    os << "    ++g_insn_count[g_nds_active];\n";
-    os << "    if (g_insn_hook_armed) runtime_insn_slow();\n";
+    // Yield check, retired-insn ordinal (always advances) and the armed
+    // payloads (deep-trace ring, event-break check, MC-HP-002 fp ring), in
+    // that order, folded behind one compare against g_nds_fast_limit: the
+    // runtime keeps the limit at zero while a payload is armed, so below it
+    // the entry is the counter bump alone (runtime_arm.h "Folded
+    // per-instruction entry"). A yielded (not-executed) instruction is not
+    // counted or fingerprinted.
+    const std::string cyc_var = cyc_var_for(ins);
+    const std::string code_var = code_var_for(ins);
+    const std::string data_var = data_var_for(ins);
+    const std::string int_var = int_var_for(ins);
+    if (ctx.fast_entry_labels) {
+        // LC_: entered below the fast limit, either from this entry check or
+        // from the previous instruction's fast fall-through (which has
+        // already done this instruction's counter bump). Below the limit the
+        // ARM9 code-fetch publication is current (the runtime holds the
+        // limit at zero while it is stale), so numC skips that check there;
+        // the slow entry calls runtime_code_cycles(), which nds_code_numc()
+        // is pinned equal to (code_cycles_fold_test), and joins past it at
+        // LD_. One call keeps the per-instruction slow path small.
+        char counted_label[24], numc_label[24];
+        std::snprintf(counted_label, sizeof counted_label, "LC_%08X", ins.pc);
+        std::snprintf(numc_label, sizeof numc_label, "LD_%08X", ins.pc);
+        os << "    uint32_t " << code_var << ";\n";
+        os << "    if (runtime_insn_due()) {\n";
+        os << "        if (runtime_insn_enter_slow()) return;\n";
+        os << "        " << code_var << " = runtime_code_cycles("
+           << fmt_hex32(ins.pc) << ");\n";
+        os << "        goto " << numc_label << ";\n";
+        os << "    }\n";
+        os << "    ++g_insn_count[g_nds_active];\n";
+        os << counted_label << ":\n";
+        os << "    " << code_var << " = "
+           << code_numc_expr(ins.pc, ins.thumb, "nds_code_numc_entered")
+           << ";\n";
+        os << numc_label << ": ;\n";
+    } else {
+        os << "    if (runtime_insn_enter()) return;\n";
+    }
 
     // Per-instruction cycle accumulator. Starts at the cond-fail cost
     // (1S fetch); the cond-pass block raises it to the full execute cost,
@@ -2196,10 +2230,6 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // below) pumps the PPU/audio/timers and delivers any pending IRQ —
     // matching the interpreter oracle, which pumps the full cost AFTER
     // executing and checks IRQs at the next boundary.
-    const std::string cyc_var = cyc_var_for(ins);
-    const std::string code_var = code_var_for(ins);
-    const std::string data_var = data_var_for(ins);
-    const std::string int_var = int_var_for(ins);
     os << "    uint32_t " << cyc_var << " = 1u;\n";
     // ARM9 combine accumulators (arm9_cycle_combine — melonDS AddCycles_C/
     // CI/CD/CDI). Declared here (unconditionally, like _cyc) so they are
@@ -2210,8 +2240,9 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // accumulated only inside the guard), so a runtime cond-fail combines as
     // class C (numC only) — matching melonDS exactly. All three are dead
     // code on the ARM7 path.
-    os << "    uint32_t " << code_var << " = "
-       << code_numc_expr(ins.pc, ins.thumb) << ";\n";
+    if (!ctx.fast_entry_labels)
+        os << "    uint32_t " << code_var << " = "
+           << code_numc_expr(ins.pc, ins.thumb) << ";\n";
     os << "    uint32_t " << data_var << " = 0u;\n";
     os << "    uint32_t " << int_var << " = 0u;\n";
 
@@ -2321,11 +2352,27 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     // above, so this site never sees a taken branch / PC write — no refill
     // term. has_data reflects whether THIS op (if it in fact executed —
     // cond-fail leaves _data/_int at 0, see above) made a data-bus access.
-    os << "    runtime_tick("
-       << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ");\n";
     // An IRQ handler may have reached the scheduler cap and unwound through
     // runtime_tick(). Do not let the interrupted generated body continue and
     // overwrite the handler's resumable PC.
+    if (ctx.fast_fallthrough) {
+        // A fast tick leaves the clock below g_nds_fast_limit and R15 at the
+        // next pc, which is exactly the state in which the next instruction's
+        // entry check is its counter bump alone: do that here and enter it
+        // past its entry.
+        char next_counted[24];
+        std::snprintf(next_counted, sizeof next_counted, "LC_%08X",
+                      ins.pc + (ins.thumb ? 2u : 4u));
+        os << "    if (runtime_tick_fast("
+           << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ")) {\n";
+        os << "        if (runtime_unwinding()) return;\n";
+        os << "        ++g_insn_count[g_nds_active];\n";
+        os << "        goto " << next_counted << ";\n";
+        os << "    }\n";
+    } else {
+        os << "    runtime_tick("
+           << arm9_tick_expr(ins, arm9_has_data(ins.op)) << ");\n";
+    }
     os << "    if (runtime_unwinding()) return;\n";
     return os.str();
 }
