@@ -107,6 +107,14 @@ struct CodegenCtx {
     // fall-through tick may bump its counter and jump to it.
     bool fast_entry_labels = false;
     bool fast_fallthrough = false;
+    // ALU run (codegen version 5). With fast_entry_labels and
+    // fast_fallthrough, a run of >= 2 instructions starting at this one, all
+    // alu_run_eligible, each emitted right after the previous with nothing in
+    // between and the last one fast_fallthrough too. The instruction then
+    // plants an ARM9 fast block after its LC_ label that executes the whole
+    // run with one budget check and one tick, and jumps to the LC_ label
+    // after the run.
+    const std::vector<Instr>* alu_run = nullptr;
 };
 
 class ArmCodegen {
@@ -116,6 +124,9 @@ public:
     // ends in a newline; callers may indent it as they please.
     static std::string emit_instr(const Instr& i, const CodegenCtx& ctx,
                                   bool* not_implemented);
+
+    // True when the instruction may be part of a CodegenCtx::alu_run.
+    static bool alu_run_eligible(const Instr& i);
 
     // Block-level helper: invoke emit_instr on every entry,
     // concatenate the result, and report whether any instruction

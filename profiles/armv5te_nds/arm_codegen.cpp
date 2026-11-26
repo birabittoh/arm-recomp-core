@@ -2064,6 +2064,136 @@ bool emit_signed_multiply(std::ostringstream& body, const Instr& ins,
     }
 }
 
+// ALU runs (codegen version 5). An instruction is eligible when its body
+// only reads and writes g_cpu registers / CPSR flags: no bus access, no PC
+// write, no mode change, nothing that can observe the clock or the retired-
+// instruction count. Its ARM9 cost is then numC + its static internal cycles
+// (when it executes), so a run of them can be budgeted up front.
+bool alu_run_op(const Instr& ins) {
+    if (ins.is_undefined || cond_never(ins.cond)) return false;
+    switch (ins.op) {
+        case IrOp::AND: case IrOp::EOR: case IrOp::SUB: case IrOp::RSB:
+        case IrOp::ADD: case IrOp::ADC: case IrOp::SBC: case IrOp::RSC:
+        case IrOp::TST: case IrOp::TEQ: case IrOp::CMP: case IrOp::CMN:
+        case IrOp::ORR: case IrOp::MOV: case IrOp::BIC: case IrOp::MVN:
+            if (ins.rd == 15) return false;
+            if (ins.op2.kind == Op2::Kind::Shifted &&
+                ins.op2.shifted.by_register &&
+                (ins.op2.shifted.rm == 15 || ins.op2.shifted.imm_or_rs == 15))
+                return false;
+            return true;
+        case IrOp::CLZ:
+            return ins.rd != 15 && ins.rm != 15;
+        case IrOp::QADD: case IrOp::QSUB: case IrOp::QDADD: case IrOp::QDSUB:
+            return ins.rd != 15 && ins.rm != 15 && ins.rn != 15;
+        case IrOp::MUL: case IrOp::MLA: case IrOp::UMULL: case IrOp::UMLAL:
+        case IrOp::SMULL: case IrOp::SMLAL:
+        case IrOp::SMLAxy: case IrOp::SMLAWy: case IrOp::SMULWy:
+        case IrOp::SMLALxy: case IrOp::SMULxy:
+            return ins.rd != 15 && ins.rm != 15 && ins.rn != 15 &&
+                   ins.rs != 15;
+        default:
+            return false;
+    }
+}
+
+// The ARM9 fast block planted after the first run instruction's LC_ label.
+// Below g_nds_fast_limit every instruction of the run would take its entry
+// and fall-through ticks on the fast path iff the clock plus the whole run's
+// cost stays under the limit (the costs are non-negative and nothing in the
+// run moves the limit), so when that holds the bodies run back to back and
+// the run's machinery is applied once: the summed cycles, the retired count
+// for the rest of the run plus the next instruction's entry bump, R15 at the
+// next pc, then the same jump to the next LC_ label the last fall-through
+// would have taken. Otherwise (or on the ARM7, where the block folds away)
+// the per-instruction code below runs unchanged.
+std::string emit_alu_run(const std::vector<Instr>& run) {
+    const Instr& first = run.front();
+    const Instr& last = run.back();
+    const uint32_t step = first.thumb ? 2u : 4u;
+    const std::string sfx = uniq_suffix(first);
+    uint32_t n_line = 0, n_edge = 0, int_static = 0, int_max = 0;
+    for (const Instr& in : run) {
+        if (!(in.thumb && (in.pc & 2u))) {
+            if (((in.pc + (in.thumb ? 4u : 8u)) & 0x1Fu) != 0u) ++n_line;
+            else ++n_edge;
+        }
+        const uint32_t ic = arm9_internal_cost(in);
+        int_max += ic;
+        if (cond_always(in.cond)) int_static += ic;
+    }
+    std::ostringstream s;
+    s << "    if (g_nds_active == NDS_ARM9) {\n";
+    s << "    uint32_t _rc" << sfx << ";\n";
+    s << "    if (nds_code_numc_run(" << fmt_hex32(first.pc) << ", "
+      << fmt_hex32(last.pc) << ", " << n_line << "u, " << n_edge << "u, &_rc"
+      << sfx << ") &&\n";
+    s << "        g_runtime_cycles + (_rc" << sfx << " + " << int_max
+      << "u) < g_nds_fast_limit) {\n";
+    s << "    uint32_t _ri" << sfx << " = " << int_static << "u;\n";
+    for (const Instr& in : run) {
+        s << "    {\n";
+        s << "    /* run " << fmt_hex32(in.pc) << " */\n";
+        emit_cond_open(s, in.cond);
+        const char* indent = indent_for(in.cond);
+        std::ostringstream b;
+        bool ok = false;
+        switch (in.op) {
+            case IrOp::CLZ: ok = emit_clz(b, in, indent); break;
+            case IrOp::QADD: case IrOp::QSUB:
+            case IrOp::QDADD: case IrOp::QDSUB:
+                ok = emit_saturating(b, in, indent); break;
+            case IrOp::SMLAxy: case IrOp::SMLAWy: case IrOp::SMULWy:
+            case IrOp::SMLALxy: case IrOp::SMULxy:
+                ok = emit_signed_multiply(b, in, indent); break;
+            case IrOp::MUL: case IrOp::MLA:
+            case IrOp::UMULL: case IrOp::UMLAL:
+            case IrOp::SMULL: case IrOp::SMLAL:
+                ok = emit_multiply(b, in, indent); break;
+            default: {
+                CodegenCtx none{};
+                ok = emit_data_processing(b, in, none, indent);
+                break;
+            }
+        }
+        if (!ok) return std::string();
+        // Multiplies add their ARM7 operand-dependent term to _cyc through
+        // runtime_mul_cycles(), which on the ARM9 is a constant with no side
+        // effect: drop that line (the run has no _cyc). Any other use of the
+        // per-instruction accumulators leaves the run out.
+        {
+            const std::string acc =
+                std::string(indent) + cyc_var_for(in) + " += ";
+            std::istringstream lines(b.str());
+            std::string line;
+            while (std::getline(lines, line)) {
+                if (line.compare(0, acc.size(), acc) == 0) continue;
+                if (line.find(cyc_var_for(in)) != std::string::npos ||
+                    line.find(int_var_for(in)) != std::string::npos ||
+                    line.find(data_var_for(in)) != std::string::npos ||
+                    line.find(code_var_for(in)) != std::string::npos)
+                    return std::string();
+                s << line << '\n';
+            }
+        }
+        const uint32_t ic = arm9_internal_cost(in);
+        if (ic != 0u && !cond_always(in.cond))
+            s << indent << "_ri" << sfx << " += " << ic << "u;\n";
+        emit_cond_close(s, in.cond);
+        s << "    }\n";
+    }
+    char next_counted[24];
+    std::snprintf(next_counted, sizeof next_counted, "LC_%08X",
+                  last.pc + step);
+    s << "    g_cpu.R[15] = " << fmt_hex32(last.pc + step) << ";\n";
+    s << "    g_runtime_cycles += _rc" << sfx << " + _ri" << sfx << ";\n";
+    s << "    g_insn_count[g_nds_active] += " << run.size() << "u;\n";
+    s << "    goto " << next_counted << ";\n";
+    s << "    }\n";
+    s << "    }\n";
+    return s.str();
+}
+
 bool emit_coprocessor(std::ostringstream& body, const Instr& ins,
                       const char* indent) {
     // ARM9 CP15 (and any future coprocessor) access. The register
@@ -2215,6 +2345,9 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
         os << "    }\n";
         os << "    ++g_insn_count[g_nds_active];\n";
         os << counted_label << ":\n";
+        if (ctx.alu_run && ctx.fast_fallthrough && ctx.alu_run->size() >= 2u &&
+            ctx.alu_run->front().pc == ins.pc)
+            os << emit_alu_run(*ctx.alu_run);
         os << "    " << code_var << " = "
            << code_numc_expr(ins.pc, ins.thumb, "nds_code_numc_entered")
            << ";\n";
@@ -2375,6 +2508,10 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
     }
     os << "    if (runtime_unwinding()) return;\n";
     return os.str();
+}
+
+bool ArmCodegen::alu_run_eligible(const Instr& ins) {
+    return alu_run_op(ins);
 }
 
 CodegenResult ArmCodegen::emit_block(const std::vector<Instr>& block,
