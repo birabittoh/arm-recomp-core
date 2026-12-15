@@ -1831,15 +1831,15 @@ bool emit_psr(std::ostringstream& body, const Instr& ins,
         }
 
         // ── CPSR write fast path ────────────────────────────────────────
-        // runtime_msr_cpsr's entire body is: expand the 4-bit field mask to
-        // a byte mask, clamp it to the flags byte in User mode, merge, and
-        // — only when the MODE bits changed — swap R13/R14 (and R8..R12 on
-        // FIQ) between register banks. There is NO IRQ recheck in it, on
-        // either side of the write: a newly unmasked IRQ is delivered at the
-        // next runtime_tick boundary exactly as the interpreter oracle
-        // delivers it, and that boundary is emitted by this instruction's
-        // own epilogue. So enabling interrupts loses nothing here — the
-        // recheck it would need never lived in the MSR path to begin with.
+        // runtime_msr_cpsr's body is: expand the 4-bit field mask to a byte
+        // mask, clamp it to the flags byte in User mode, merge, swap
+        // R13/R14 (and R8..R12 on FIQ) between register banks only when the
+        // MODE bits changed, and drop the per-instruction cycle limit when
+        // the write clears CPSR.I. A newly unmasked IRQ is delivered at this
+        // instruction's own runtime_tick, but only on the faithful tick: a
+        // fast tick under the limit does not look at pending IRQs, so the
+        // inline merge must drop the limit too, or the IRQ waits until the
+        // end of the slice.
         //
         // What remains is the mode/bank question, and it is decidable
         // inline: the mask is a compile-time constant, so the byte mask is
@@ -1876,6 +1876,9 @@ bool emit_psr(std::ostringstream& body, const Instr& ins,
         if (can_change_mode)
             body << " && ((g_cpu.cpsr ^ " << vv << ") & 0x1Fu) == 0u";
         body << ") {\n";
+        if (byte_mask & 0x80u)  // the write can clear CPSR.I
+            body << indent << "    if (g_cpu.cpsr & ~" << vv
+                 << " & 0x80u) g_nds_fast_limit = 0u;\n";
         body << indent << "    " << merge << "\n";
         body << indent << "} else {\n";
         body << indent << "    runtime_msr_cpsr(" << vv << ", " << mask
