@@ -2398,7 +2398,41 @@ bool emit_run_memory(std::ostringstream& s, const Instr& in,
     return true;
 }
 
-std::string emit_mem_run(const std::vector<Instr>& run) {
+// A direct branch taken inside a run, after `before` further instructions:
+// the taken path of emit_direct_branch with the run's own tick folded in.
+// Below the limit runtime_slice_yield() is always false (the limit never
+// exceeds the slice cap), so only the slow tick asks it.
+void emit_run_transfer(std::ostringstream& s, uint32_t target,
+                       std::size_t before, const std::string& cost,
+                       bool taken_branch, const CodegenCtx& ctx,
+                       const char* indent) {
+    s << indent << "g_cpu.R[15] = " << fmt_hex32(target) << ";\n";
+    if (before != 0u)
+        s << indent << "g_insn_count[g_nds_active] += " << before << "u;\n";
+    bool past_entry = false, past_ready = false;
+    if (ctx.run_entries) {
+        const auto it = ctx.run_entries->find(target);
+        past_entry = it != ctx.run_entries->end();
+        past_ready = past_entry && it->second;
+    }
+    if (past_entry) {
+        s << indent << "if (runtime_tick_fast(" << cost << ")) {\n";
+        s << indent << "    ++g_insn_count[g_nds_active];\n";
+        s << indent << "    goto " << pc_label(past_ready ? "LM" : "LC", target)
+          << ";\n";
+        s << indent << "}\n";
+    } else {
+        s << indent << "runtime_tick(" << cost << ");\n";
+    }
+    s << indent << "if (runtime_unwinding()) return;\n";
+    if (taken_branch)
+        s << indent << "if (runtime_slice_yield()) { g_cpu.R[15] = "
+          << fmt_hex32(target) << "; return; }\n";
+    s << indent << "goto " << pc_label("L", target) << ";\n";
+}
+
+std::string emit_mem_run(const std::vector<Instr>& run,
+                         const CodegenCtx& ctx) {
     const uint32_t step = run.front().thumb ? 2u : 4u;
     const std::string sfx = uniq_suffix(run.front());
     const std::string again = pc_label("LR", run.front().pc);
@@ -2409,16 +2443,31 @@ std::string emit_mem_run(const std::vector<Instr>& run) {
     };
     std::ostringstream s;
     s << "    if (nds_run_ready()) {\n";
+    s << pc_label("LM", run.front().pc) << ": ;\n";
     // The cost of the conditional instructions that did execute.
     s << "    uint32_t " << var << " = 0u;\n";
     uint32_t fixed = 0;
     for (std::size_t k = 0; k < run.size(); ++k) {
         const Instr& in = run[k];
         const bool always = cond_always(in.cond);
-        const uint32_t code = run_code_cost(in), exec = run_exec_cost(in);
         const char* indent = indent_for(in.cond);
         s << "    {\n    /* run " << fmt_hex32(in.pc) << " */\n";
         emit_cond_open(s, in.cond);
+        const uint32_t code = run_code_cost(in);
+        if (in.op == IrOp::B) {
+            // Taken: the target's refill alone (branch_tick_expr). Not
+            // taken: the fetch.
+            const uint32_t refill =
+                ((in.branch_target | (in.thumb ? 1u : 0u)) & 3u) == 1u ? 3u
+                                                                       : 4u;
+            emit_run_transfer(s, in.branch_target, k,
+                              cost_expr(fixed + refill), true, ctx, indent);
+            emit_cond_close(s, in.cond);
+            s << "    }\n";
+            fixed += code;
+            continue;
+        }
+        const uint32_t exec = run_exec_cost(in);
         if (alu_run_op(in)) {
             if (!emit_run_alu_body(s, in, indent)) return std::string();
         } else {
@@ -2435,14 +2484,9 @@ std::string emit_mem_run(const std::vector<Instr>& run) {
         s << "    }\n";
         fixed += code + (always ? exec : 0u);
     }
-    s << "    g_cpu.R[15] = " << fmt_hex32(next_pc) << ";\n";
-    s << "    g_insn_count[g_nds_active] += " << run.size() - 1u << "u;\n";
-    s << "    if (runtime_tick_fast(" << cost_expr(fixed) << ")) {\n";
-    s << "        ++g_insn_count[g_nds_active];\n";
-    s << "        goto " << pc_label("LC", next_pc) << ";\n";
-    s << "    }\n";
-    s << "    if (runtime_unwinding()) return;\n";
-    s << "    goto " << pc_label("L", next_pc) << ";\n";
+    if (run.back().op != IrOp::B || !cond_always(run.back().cond))
+        emit_run_transfer(s, next_pc, run.size() - 1u, cost_expr(fixed),
+                          false, ctx, "    ");
     s << "    }\n";
     s << again << ": ;\n";
     return s.str();
@@ -2603,10 +2647,10 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
             ctx.alu_run->front().pc == ins.pc)
             os << "#if !defined(NDS_BANK_FLAT_TIMING)\n"
                << emit_alu_run(*ctx.alu_run) << "#endif\n";
-        if (ctx.mem_run && ctx.fast_fallthrough && ctx.mem_run->size() >= 2u &&
+        if (ctx.mem_run && !ctx.mem_run->empty() &&
             ctx.mem_run->front().pc == ins.pc)
             os << "#if defined(NDS_BANK_RUNS)\n"
-               << emit_mem_run(*ctx.mem_run) << "#endif\n";
+               << emit_mem_run(*ctx.mem_run, ctx) << "#endif\n";
         os << "    " << code_var << " = "
            << code_numc_expr(ins.pc, ins.thumb, "nds_code_numc_entered")
            << ";\n";

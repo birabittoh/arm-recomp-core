@@ -119,6 +119,12 @@ struct CodegenCtx {
     // instruction mem_run_eligible. Only banks built with NDS_BANK_RUNS
     // (approximate ARM9 timing) compile it, and they leave alu_run out.
     const std::vector<Instr>* mem_run = nullptr;
+    // Codegen version 7: a memory run may also hold direct branches (B) to
+    // labels of this body, and end with an unconditional one. Where a run may
+    // enter a pc without its entry check: the LC_ label (false) or, when a
+    // memory run starts there, its LM_ label past the nds_run_ready() test
+    // (true). A pc that is not in the map is entered at its L_ label.
+    const std::unordered_map<uint32_t, bool>* run_entries = nullptr;
 };
 
 class ArmCodegen {
