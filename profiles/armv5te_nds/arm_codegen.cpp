@@ -2100,6 +2100,53 @@ bool alu_run_op(const Instr& ins) {
     }
 }
 
+// The register-only body of one run instruction (alu_run_op), without its
+// condition guard. False when it cannot be part of a run after all.
+bool emit_run_alu_body(std::ostringstream& s, const Instr& in,
+                       const char* indent) {
+    std::ostringstream b;
+    bool ok = false;
+    switch (in.op) {
+        case IrOp::CLZ: ok = emit_clz(b, in, indent); break;
+        case IrOp::QADD: case IrOp::QSUB:
+        case IrOp::QDADD: case IrOp::QDSUB:
+            ok = emit_saturating(b, in, indent); break;
+        case IrOp::SMLAxy: case IrOp::SMLAWy: case IrOp::SMULWy:
+        case IrOp::SMLALxy: case IrOp::SMULxy:
+            ok = emit_signed_multiply(b, in, indent); break;
+        case IrOp::MUL: case IrOp::MLA:
+        case IrOp::UMULL: case IrOp::UMLAL:
+        case IrOp::SMULL: case IrOp::SMLAL:
+            ok = emit_multiply(b, in, indent); break;
+        default: {
+            CodegenCtx none{};
+            ok = emit_data_processing(b, in, none, indent);
+            break;
+        }
+    }
+    if (!ok) return false;
+    // Multiplies add their ARM7 operand-dependent term to _cyc through
+    // runtime_mul_cycles(), which on the ARM9 is a constant with no side
+    // effect: drop that line (the run has no _cyc). Any other use of the
+    // per-instruction accumulators leaves the run out.
+    {
+        const std::string acc =
+            std::string(indent) + cyc_var_for(in) + " += ";
+        std::istringstream lines(b.str());
+        std::string line;
+        while (std::getline(lines, line)) {
+            if (line.compare(0, acc.size(), acc) == 0) continue;
+            if (line.find(cyc_var_for(in)) != std::string::npos ||
+                line.find(int_var_for(in)) != std::string::npos ||
+                line.find(data_var_for(in)) != std::string::npos ||
+                line.find(code_var_for(in)) != std::string::npos)
+                return false;
+            s << line << '\n';
+        }
+    }
+    return true;
+}
+
 // The ARM9 fast block planted after the first run instruction's LC_ label.
 // Below g_nds_fast_limit every instruction of the run would take its entry
 // and fall-through ticks on the fast path iff the clock plus the whole run's
@@ -2139,46 +2186,7 @@ std::string emit_alu_run(const std::vector<Instr>& run) {
         s << "    /* run " << fmt_hex32(in.pc) << " */\n";
         emit_cond_open(s, in.cond);
         const char* indent = indent_for(in.cond);
-        std::ostringstream b;
-        bool ok = false;
-        switch (in.op) {
-            case IrOp::CLZ: ok = emit_clz(b, in, indent); break;
-            case IrOp::QADD: case IrOp::QSUB:
-            case IrOp::QDADD: case IrOp::QDSUB:
-                ok = emit_saturating(b, in, indent); break;
-            case IrOp::SMLAxy: case IrOp::SMLAWy: case IrOp::SMULWy:
-            case IrOp::SMLALxy: case IrOp::SMULxy:
-                ok = emit_signed_multiply(b, in, indent); break;
-            case IrOp::MUL: case IrOp::MLA:
-            case IrOp::UMULL: case IrOp::UMLAL:
-            case IrOp::SMULL: case IrOp::SMLAL:
-                ok = emit_multiply(b, in, indent); break;
-            default: {
-                CodegenCtx none{};
-                ok = emit_data_processing(b, in, none, indent);
-                break;
-            }
-        }
-        if (!ok) return std::string();
-        // Multiplies add their ARM7 operand-dependent term to _cyc through
-        // runtime_mul_cycles(), which on the ARM9 is a constant with no side
-        // effect: drop that line (the run has no _cyc). Any other use of the
-        // per-instruction accumulators leaves the run out.
-        {
-            const std::string acc =
-                std::string(indent) + cyc_var_for(in) + " += ";
-            std::istringstream lines(b.str());
-            std::string line;
-            while (std::getline(lines, line)) {
-                if (line.compare(0, acc.size(), acc) == 0) continue;
-                if (line.find(cyc_var_for(in)) != std::string::npos ||
-                    line.find(int_var_for(in)) != std::string::npos ||
-                    line.find(data_var_for(in)) != std::string::npos ||
-                    line.find(code_var_for(in)) != std::string::npos)
-                    return std::string();
-                s << line << '\n';
-            }
-        }
+        if (!emit_run_alu_body(s, in, indent)) return std::string();
         const uint32_t ic = arm9_internal_cost(in);
         if (ic != 0u && !cond_always(in.cond))
             s << indent << "_ri" << sfx << " += " << ic << "u;\n";
@@ -2194,6 +2202,249 @@ std::string emit_alu_run(const std::vector<Instr>& run) {
     s << "    goto " << next_counted << ";\n";
     s << "    }\n";
     s << "    }\n";
+    return s.str();
+}
+
+// Memory runs (codegen version 6), compiled only where guest timing is
+// approximate (NDS_BANK_RUNS): a straight line of register-only instructions
+// and loads/stores that hit ordinary RAM, executed with one tick at its end.
+// What such an access costs is static there, so the run's cost is too.
+//
+// Anything else a memory instruction can do (I/O, video memory, unmapped
+// addresses) is found out before it has any effect: the run is left with
+// exactly the state the per-instruction code has at that point, and that code
+// executes it. The tick at the end may pass the slice's limit by the run's
+// own cost; it then takes the slow path as any other tick.
+bool mem_run_op(const Instr& ins) {
+    if (alu_run_op(ins)) return true;
+    if (ins.is_undefined || cond_never(ins.cond)) return false;
+    switch (ins.op) {
+        case IrOp::LDR: case IrOp::LDRB: case IrOp::LDRH:
+        case IrOp::LDRSB: case IrOp::LDRSH:
+            if (ins.rd == 15) return false;
+            break;
+        case IrOp::STR: case IrOp::STRB: case IrOp::STRH:
+            break;
+        case IrOp::LDM: case IrOp::STM:
+            return ins.block.reg_list != 0 && !ins.block.s_bit &&
+                   ins.block.rn != 15 &&
+                   !(ins.block.load && (ins.block.reg_list & 0x8000u));
+        default:
+            return false;
+    }
+    if (ins.mem.by_register && ins.mem.reg_offset.rm == 15) return false;
+    return ins.mem.rn != 15 || (ins.mem.pre_indexed && !ins.mem.writeback);
+}
+
+// numC of the cached code class: NDS_ARM9_CODE_K(pc, thumb) >> 8 & 0xFF.
+uint32_t run_code_cost(const Instr& in) {
+    if (in.thumb && (in.pc & 2u)) return 0u;
+    return ((in.pc + (in.thumb ? 4u : 8u)) & 0x1Fu) != 0u ? 1u : 3u;
+}
+
+// What executing the instruction adds to numC: its internal cycles, or for a
+// RAM access arm9_cycle_combine(numC, 3 + 1 per further word) less numC.
+uint32_t run_exec_cost(const Instr& in) {
+    if (alu_run_op(in)) return arm9_internal_cost(in);
+    uint32_t data = 3u;
+    if (in.op == IrOp::LDM || in.op == IrOp::STM) {
+        data = 2u;
+        for (int r = 0; r < 16; ++r)
+            if (in.block.reg_list & (1u << r)) ++data;
+    }
+    const uint32_t code = run_code_cost(in);
+    const uint32_t sum = code + data;
+    uint32_t cost = code > data ? code : data;
+    if (sum > 6u && sum - 6u > cost) cost = sum - 6u;
+    return cost - code;
+}
+
+std::string pc_label(const char* prefix, uint32_t pc) {
+    char buf[24];
+    std::snprintf(buf, sizeof buf, "%s_%08X", prefix, pc);
+    return buf;
+}
+
+// Leave the run before `pc`, with `done` (>= 1) of its instructions retired
+// at a cost of `cost`.
+std::string run_leave(uint32_t pc, std::size_t done, const std::string& cost) {
+    std::ostringstream s;
+    s << "switch (nds_run_leave(" << fmt_hex32(pc) << ", " << (done - 1u)
+      << "u, " << cost << ")) { case 0u: goto " << pc_label("LC", pc)
+      << "; case 1u: goto " << pc_label("L", pc) << "; default: return; }";
+    return s.str();
+}
+
+bool emit_run_memory(std::ostringstream& s, const Instr& in,
+                     const char* indent, const std::string& bail,
+                     const std::string& leave_after) {
+    const std::string sfx = uniq_suffix(in);
+    const auto reg = [](unsigned r) {
+        return "g_cpu.R[" + std::to_string(r) + "]";
+    };
+    if (in.op == IrOp::LDM || in.op == IrOp::STM) {
+        const auto& blk = in.block;
+        unsigned n = 0;
+        for (int r = 0; r < 16; ++r) if (blk.reg_list & (1u << r)) ++n;
+        s << indent << "uint32_t _b" << sfx << " = " << reg(blk.rn) << ";\n";
+        s << indent << "uint32_t _a" << sfx << " = (_b" << sfx;
+        if (blk.add) { if (blk.pre_indexed) s << " + 4u"; }
+        else s << " - " << (blk.pre_indexed ? 4u * n : 4u * (n - 1u)) << "u";
+        s << ") & ~3u;\n";
+        const std::string fb = "(_b" + sfx + (blk.add ? " + " : " - ") +
+                               std::to_string(4u * n) + "u)";
+        const bool base_in_list = (blk.reg_list & (1u << blk.rn)) != 0;
+        unsigned at = 0;
+        if (blk.load) {
+            s << indent << "const uint8_t* _p" << sfx
+              << " = runtime_run_span(_a" << sfx << ", " << 4u * n << "u);\n";
+            s << indent << "if (__builtin_expect(!_p" << sfx << ", 0)) "
+              << bail << "\n";
+            for (int r = 0; r < 16; ++r)
+                if (blk.reg_list & (1u << r))
+                    s << indent << reg(r) << " = nds_run_u32(_p" << sfx
+                      << " + " << 4u * at++ << "u);\n";
+            if (blk.writeback && !base_in_list)
+                s << indent << reg(blk.rn) << " = " << fb << ";\n";
+            return true;
+        }
+        s << indent << "const uint32_t _t" << sfx << "[" << n << "] = {";
+        for (int r = 0; r < 16; ++r) {
+            if (!(blk.reg_list & (1u << r))) continue;
+            if (at++) s << ", ";
+            if (r == 15) s << fmt_hex32(stm_pc_store_value(in));
+            else if (blk.writeback && r == blk.rn &&
+                     (blk.reg_list & ((1u << r) - 1u)) != 0) s << fb;
+            else s << reg(r);
+        }
+        s << "};\n";
+        const std::string back = blk.writeback
+            ? reg(blk.rn) + " = " + fb + "; " : std::string();
+        s << indent << "uint32_t _s" << sfx << " = runtime_run_store_block(_a"
+          << sfx << ", _t" << sfx << ", " << n << "u);\n";
+        s << indent << "if (__builtin_expect(_s" << sfx << " != 1u, 0)) { "
+          << "if (!_s" << sfx << ") " << bail << " " << back << leave_after
+          << " }\n";
+        if (!back.empty()) s << indent << back << "\n";
+        return true;
+    }
+
+    const auto& mem = in.mem;
+    s << indent << "uint32_t _base" << sfx << " = " << read_reg_expr(mem.rn, in);
+    if (in.thumb && mem.rn == 15) s << " & ~3u";
+    s << ";\n";
+    emit_mem_offset(s, mem, in, "_off" + sfx, indent);
+    const std::string moved = "_base" + sfx + (mem.add ? " + " : " - ") +
+                              "_off" + sfx;
+    s << indent << "uint32_t _ea" << sfx << " = "
+      << (mem.pre_indexed ? moved : "_base" + sfx) << ";\n";
+    const std::string ea = "_ea" + sfx;
+    const bool writes_back = mem.writeback || !mem.pre_indexed;
+    const std::string back = writes_back
+        ? reg(mem.rn) + " = " + (mem.pre_indexed ? ea : moved) + "; "
+        : std::string();
+
+    unsigned width = 4u;
+    switch (in.op) {
+        case IrOp::LDRB: case IrOp::STRB: case IrOp::LDRSB: width = 1u; break;
+        case IrOp::LDRH: case IrOp::STRH: case IrOp::LDRSH: width = 2u; break;
+        default: break;
+    }
+    const std::string aligned = width == 4u ? ea + " & ~3u"
+                              : width == 2u ? ea + " & ~1u" : ea;
+    if (in.op == IrOp::STR || in.op == IrOp::STRB || in.op == IrOp::STRH) {
+        const std::string value =
+            in.rd == 15 ? fmt_hex32(in.pc + 12u) : reg(in.rd);
+        s << indent << "uint32_t _s" << sfx << " = runtime_run_store_u"
+          << width * 8u << "(" << aligned << ", " << value << ");\n";
+        s << indent << "if (__builtin_expect(_s" << sfx << " != 1u, 0)) { "
+          << "if (!_s" << sfx << ") " << bail << " " << back << leave_after
+          << " }\n";
+        if (!back.empty()) s << indent << back << "\n";
+        return true;
+    }
+
+    const std::string p = "_p" + sfx, v = "_v" + sfx;
+    s << indent << "const uint8_t* " << p << " = nds_run_ptr(" << aligned
+      << ", " << width << "u);\n";
+    s << indent << "if (__builtin_expect(!" << p << ", 0)) " << bail << "\n";
+    s << indent << "uint32_t " << v << ";\n";
+    switch (in.op) {
+        case IrOp::LDR:
+            s << indent << "{ uint32_t _w = nds_run_u32(" << p
+              << "); uint32_t _rot = (" << ea << " & 3u) * 8u; " << v
+              << " = (_w >> _rot) | (_w << ((32u - _rot) & 31u)); }\n";
+            break;
+        case IrOp::LDRB:
+            s << indent << v << " = *" << p << ";\n";
+            break;
+        case IrOp::LDRSB:
+            s << indent << v << " = (uint32_t)(int32_t)(int8_t)*" << p << ";\n";
+            break;
+        case IrOp::LDRH:
+            s << indent << "{ uint32_t _h = nds_run_u16(" << p << "); " << v
+              << " = (" << ea << " & 1u) ? ((_h >> 8) | (_h << 24)) : _h; }\n";
+            break;
+        case IrOp::LDRSH:
+            s << indent << v << " = (" << ea << " & 1u) ? "
+              << "(uint32_t)(int32_t)(int8_t)" << p << "[1] : "
+              << "(uint32_t)(int32_t)(int16_t)nds_run_u16(" << p << ");\n";
+            break;
+        default:
+            return false;
+    }
+    if (writes_back && mem.rn != in.rd) s << indent << back << "\n";
+    s << indent << reg(in.rd) << " = " << v << ";\n";
+    return true;
+}
+
+std::string emit_mem_run(const std::vector<Instr>& run) {
+    const uint32_t step = run.front().thumb ? 2u : 4u;
+    const std::string sfx = uniq_suffix(run.front());
+    const std::string again = pc_label("LR", run.front().pc);
+    const uint32_t next_pc = run.back().pc + step;
+    const std::string var = "_ri" + sfx;
+    const auto cost_expr = [&](uint32_t fixed) {
+        return std::to_string(fixed) + "u + " + var;
+    };
+    std::ostringstream s;
+    s << "    if (nds_run_ready()) {\n";
+    // The cost of the conditional instructions that did execute.
+    s << "    uint32_t " << var << " = 0u;\n";
+    uint32_t fixed = 0;
+    for (std::size_t k = 0; k < run.size(); ++k) {
+        const Instr& in = run[k];
+        const bool always = cond_always(in.cond);
+        const uint32_t code = run_code_cost(in), exec = run_exec_cost(in);
+        const char* indent = indent_for(in.cond);
+        s << "    {\n    /* run " << fmt_hex32(in.pc) << " */\n";
+        emit_cond_open(s, in.cond);
+        if (alu_run_op(in)) {
+            if (!emit_run_alu_body(s, in, indent)) return std::string();
+        } else {
+            const std::string bail = k == 0 ? "goto " + again + ";"
+                : run_leave(in.pc, k, cost_expr(fixed));
+            if (!emit_run_memory(s, in, indent, bail,
+                    run_leave(in.pc + step, k + 1u,
+                              cost_expr(fixed + code + exec))))
+                return std::string();
+        }
+        if (!always && exec != 0u)
+            s << indent << var << " += " << exec << "u;\n";
+        emit_cond_close(s, in.cond);
+        s << "    }\n";
+        fixed += code + (always ? exec : 0u);
+    }
+    s << "    g_cpu.R[15] = " << fmt_hex32(next_pc) << ";\n";
+    s << "    g_insn_count[g_nds_active] += " << run.size() - 1u << "u;\n";
+    s << "    if (runtime_tick_fast(" << cost_expr(fixed) << ")) {\n";
+    s << "        ++g_insn_count[g_nds_active];\n";
+    s << "        goto " << pc_label("LC", next_pc) << ";\n";
+    s << "    }\n";
+    s << "    if (runtime_unwinding()) return;\n";
+    s << "    goto " << pc_label("L", next_pc) << ";\n";
+    s << "    }\n";
+    s << again << ": ;\n";
     return s.str();
 }
 
@@ -2350,7 +2601,12 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
         os << counted_label << ":\n";
         if (ctx.alu_run && ctx.fast_fallthrough && ctx.alu_run->size() >= 2u &&
             ctx.alu_run->front().pc == ins.pc)
-            os << emit_alu_run(*ctx.alu_run);
+            os << "#if !defined(NDS_BANK_FLAT_TIMING)\n"
+               << emit_alu_run(*ctx.alu_run) << "#endif\n";
+        if (ctx.mem_run && ctx.fast_fallthrough && ctx.mem_run->size() >= 2u &&
+            ctx.mem_run->front().pc == ins.pc)
+            os << "#if defined(NDS_BANK_RUNS)\n"
+               << emit_mem_run(*ctx.mem_run) << "#endif\n";
         os << "    " << code_var << " = "
            << code_numc_expr(ins.pc, ins.thumb, "nds_code_numc_entered")
            << ";\n";
@@ -2515,6 +2771,10 @@ std::string ArmCodegen::emit_instr(const Instr& ins, const CodegenCtx& ctx,
 
 bool ArmCodegen::alu_run_eligible(const Instr& ins) {
     return alu_run_op(ins);
+}
+
+bool ArmCodegen::mem_run_eligible(const Instr& ins) {
+    return mem_run_op(ins);
 }
 
 CodegenResult ArmCodegen::emit_block(const std::vector<Instr>& block,

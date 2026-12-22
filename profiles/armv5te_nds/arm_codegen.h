@@ -115,6 +115,10 @@ struct CodegenCtx {
     // run with one budget check and one tick, and jumps to the LC_ label
     // after the run.
     const std::vector<Instr>* alu_run = nullptr;
+    // Memory run (codegen version 6), under the same rules but with every
+    // instruction mem_run_eligible. Only banks built with NDS_BANK_RUNS
+    // (approximate ARM9 timing) compile it, and they leave alu_run out.
+    const std::vector<Instr>* mem_run = nullptr;
 };
 
 class ArmCodegen {
@@ -127,6 +131,8 @@ public:
 
     // True when the instruction may be part of a CodegenCtx::alu_run.
     static bool alu_run_eligible(const Instr& i);
+    // True when the instruction may be part of a CodegenCtx::mem_run.
+    static bool mem_run_eligible(const Instr& i);
 
     // Block-level helper: invoke emit_instr on every entry,
     // concatenate the result, and report whether any instruction
